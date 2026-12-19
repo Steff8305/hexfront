@@ -157,6 +157,7 @@ th{color:var(--mut);font-weight:600}
 <li>Transportzug: Er wird in einer Fabrik mit Gleisanschluss gebaut (eine Schiene auf der Fabrik) und fährt nur auf Schienen, 9 Felder weit. Er fasst 6 Plätze: ein Fahrzeug braucht 2, Infanterie 1, also z. B. 3 Fahrzeuge oder 6 Infanterie. Ein- und ausgeladen wird nur an Bahnhöfen und Fabriken mit Gleisanschluss.</li>
 <li>Ein Scanner, der gerade gebaut wurde, klärt erst ab deinem nächsten Zug auf.</li>
 <li>Truppentransporter: Infanterie steigt ein, indem sie auf das Feld des Transporters zieht (bis zu 3). Tippst du einen beladenen Transporter an, wählst du zwischen Bewegen und Entladen. Entladene Infanterie zieht 1 Feld weit auf ein Nachbarfeld, darf in dieser Runde aber nicht mehr angreifen und keine Fabrik und kein Hauptquartier einnehmen; Städte schon. Wer in dieser Runde eingestiegen ist, kann erst in der nächsten Runde wieder aussteigen. Wird der Transporter zerstört, ist die Ladung verloren.</li>
+<li>Online spielen: Unter „Neues Spiel“ → „Online über das Internet“ erstellst du ein Spiel und bekommst einen Code und einen Link für deine Freunde. Sie öffnen den Link, wählen, wer sie sind, und nehmen sich eine freie Farbe. Jeder spielt auf seinem eigenen Gerät und sieht nur sein eigenes Sichtfeld; nach jedem beendeten Zug geht der Spielstand an alle. Computer-Gegner rechnet der Browser des Gastgebers. Der Online-Modus läuft nur in der Version auf GitHub, nicht in der Claude-Vorschau.</li>
 <li>Karte bewegen: Maus an den Kartenrand führen, Scrollleisten oder Mausrad (mit Umschalt seitwärts), auf Touchgeräten wischen. Mit − und + zoomst du.</li>
 <li>Tasten: Esc hebt die Auswahl auf, N wählt die nächste Einheit, E beendet den Zug.</li>
 </ul>
@@ -256,7 +257,7 @@ const repVal=(u,t)=>u.k=='hqgun'?2:u.k=='inf'?(t=='C'?4:6):(t=='C'?2:8);
 const board=(u,o)=>{if(!o||o===u||o.s!=u.s)return false;if(o.k=='apc')return u.k=='inf'&&o.cargo.length<3;if(o.k=='train')return!['air','rail'].includes(U[u.k].m)&&!(u.cargo&&u.cargo.length)&&loadPt(ui(o))&&cload(o)+csize(u)<=6;return false};
 const canUnload=a=>(a.k=='apc'||a.k=='train'&&loadPt(ui(a)))&&!a.acted&&a.cargo.some(x=>!x.acted);
 const omni=()=>G.over||G.ai.every(a=>a);
-function viewer(){if(!G.ai[G.side])return G.side;if(G.lastHuman!=null)return G.lastHuman;const h=G.ai.indexOf(false);return h<0?0:h}
+function viewer(){if(netOn())return NET.me;if(!G.ai[G.side])return G.side;if(G.lastHuman!=null)return G.lastHuman;const h=G.ai.indexOf(false);return h<0?0:h}
 const gain=s=>G.ai[s]?Math.round(inc(s)*DIFF[G.diff].mul/50)*50:inc(s);
 const ownBld=(t,s)=>t.own==s;
 const foeBld=(t,s)=>T[t.t].b&&t.own!=s&&!ally(t.own,s);
@@ -368,20 +369,154 @@ function fixedMap(){
   return{g,own,sy,start:[['inf',2,14],['inf',5,13],['tank',4,14],['rec',5,14],['art',3,13],['inf',6,12]].map(([k,c,r])=>[k,idx(c,r)])};
 }
 
+/* ---------- online play (Firebase Realtime Database via REST + streaming) ---------- */
+const ONLINE_DB='https://hexfront-3e0cd-default-rtdb.europe-west1.firebasedatabase.app';
+let NET=null;
+const dbUrl=()=>{let u=ONLINE_DB;try{u=u||localStorage.getItem('hexfront-db')||''}catch(e){}return u.trim().replace(/\/+$/,'')};
+const myCid=(()=>{let c;try{c=localStorage.getItem('hexfront-cid')}catch(e){}if(!c){c=Math.random().toString(36).slice(2,10);try{localStorage.setItem('hexfront-cid',c)}catch(e){}}return c})();
+const netOn=()=>!!(NET&&NET.active);
+const myTurn=()=>!G.ai[G.side]&&(!netOn()||NET.me==G.side);
+function b64(u8){let s='';for(let i=0;i<u8.length;i+=8192)s+=String.fromCharCode.apply(null,u8.subarray(i,i+8192));return btoa(s)}
+function unb64(s){const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u}
+async function gz(str){if(!window.CompressionStream)return{raw:str};const buf=await new Response(new Blob([str]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();return{z:b64(new Uint8Array(buf))}}
+async function ungz(o){if(o.raw)return o.raw;return await new Response(new Blob([unb64(o.z)]).stream().pipeThrough(new DecompressionStream('gzip'))).text()}
+async function rest(path,method='GET',body){const r=await fetch(`${NET.url}/games/${NET.code}${path}.json`,{method,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
+function pack(){
+  return{v:1,n:G.n,cols:COLS,rows:ROWS,cfg:CFG,turn:G.turn,side:G.side,over:G.over,result:G.result||null,ai:G.ai,team:G.team,alive:G.alive,diff:G.diff,nid:G.nid,lastHuman:G.lastHuman,cr:G.cr,st:G.st,sites:G.sites,mines:G.mines,
+    map:G.map,units:G.units.map(u=>({...u,anim:null})),seen:G.seen.map(b64),mem:G.mem.map(a=>Array.from(a,v=>String.fromCharCode(v+66)).join('')),memT:G.memT.map(a=>a.join('')),mrail:G.mrail.map(b64)};
+}
+function makeSides(n,cfg){return ORDER[n].map((k,s)=>({...PAL[k],key:k,f:n==2?(s?-1:1):(s<2?1:-1),p:PEOPLE[cfg.pl[k]]||null}))}
+function unpack(o){
+  COLS=o.cols;ROWS=o.rows;N=COLS*ROWS;CFG=o.cfg;SIDE=makeSides(o.n,o.cfg);
+  G={n:o.n,map:o.map,units:o.units,turn:o.turn,side:o.side,over:o.over,result:o.result,ai:o.ai,team:o.team,alive:o.alive,diff:o.diff,nid:o.nid,lastHuman:o.lastHuman,cr:o.cr,st:o.st,sites:o.sites||[],mines:o.mines||[],
+    vis:o.ai.map(()=>new Uint8Array(N)),seen:o.seen.map(unb64),mem:o.mem.map(s=>Int8Array.from(s,ch=>ch.charCodeAt(0)-66)),memT:o.memT.map(s=>s.split('')),mrail:o.mrail.map(unb64),token:{}};
+}
+function netPush(){
+  if(!netOn())return;const snap=JSON.stringify(pack()),rev=++NET.rev;
+  NET.q=(NET.q||Promise.resolve()).then(async()=>{const body={rev,by:myCid,...await gz(snap)};await rest('/state','PUT',body)}).catch(e=>{console.error(e);log('Der Zug konnte nicht übertragen werden. Prüfe die Internetverbindung.',-1)});
+}
+async function netLoad(st){
+  const o=JSON.parse(await ungz(st));if(!NET||st.rev<=NET.rev&&NET.active)return;
+  const first=!NET.active,prev=first?null:G.side;
+  NET.rev=st.rev;unpack(o);NET.active=true;NET.me=ORDER[G.n].indexOf(NET.color);
+  modal.hidden=true;modal.classList.remove('solid');clearSel();fx=[];busy=false;
+  icons();resize();updVis();drawBg();
+  if(first){$('#log').innerHTML='';log(`Online-Spiel ${NET.code}: Du spielst ${tag(NET.me)}.`,NET.me);focusHex(G.map.findIndex(t=>t.t=='H'&&t.home==NET.me),true)}
+  else if(prev!=G.side)log(`${tag(prev)} hat den Zug beendet.`,prev);
+  if(!G.over&&G.side==NET.me&&(first||prev!=G.side)){log('Du bist am Zug!',NET.me);if(!first)focusHex(G.map.findIndex(t=>t.t=='H'&&t.home==NET.me))}
+  refresh();
+  if(G.over&&G.result)showResult();
+  else if(NET.host&&G.ai[G.side]&&!busy)aiTurn();
+}
+function netLeave(){if(NET&&NET.es)NET.es.close();NET=null}
+function netConnect(code,pid){
+  netLeave();const url=dbUrl();NET={url,code,pid,doc:null,rev:0,active:false,host:false,color:null};
+  let es;try{es=new EventSource(`${url}/games/${code}.json`)}catch(e){lobbyErr('Keine Verbindung zum Spielserver.');return}
+  NET.es=es;
+  const apply=(ev,patch)=>{const{path,data}=JSON.parse(ev.data);const keys=path.split('/').filter(Boolean);
+    if(!keys.length){if(patch)NET.doc={...(NET.doc||{}),...data};else NET.doc=data}
+    else{NET.doc=NET.doc||{};let o=NET.doc;for(let k=0;k<keys.length-1;k++){o[keys[k]]=o[keys[k]]&&typeof o[keys[k]]=='object'?o[keys[k]]:{};o=o[keys[k]]}const last=keys[keys.length-1];
+      if(patch&&data&&typeof data=='object')o[last]={...(o[last]||{}),...data};else if(data===null)delete o[last];else o[last]=data}
+    onDoc()};
+  es.addEventListener('put',e=>apply(e,false));es.addEventListener('patch',e=>apply(e,true));
+  es.onerror=()=>{if(NET&&NET.es===es&&!NET.active&&!NET.doc)lobbyErr('Keine Verbindung zum Spielserver. Stimmt die Adresse? In der Claude-Vorschau ist der Online-Modus gesperrt, er läuft nur in deiner GitHub-Version.')};
+}
+function onDoc(){
+  const d=NET.doc;if(!d){lobbyErr(`Es gibt kein Spiel mit dem Code ${NET.code}.`);return}if(!d.meta)return;
+  const sl=d.meta.slots||{};NET.host=d.meta.host==myCid;NET.color=Object.keys(sl).find(k=>sl[k].cid==myCid)||null;
+  if(d.state&&d.state.rev>NET.rev&&(d.state.by!=myCid||!NET.active)){if(NET.color)netLoad(d.state);else if(!NET.active)renderLobby('Dieses Spiel hat schon begonnen und alle Plätze sind vergeben.');return}
+  if(!NET.active)renderLobby();
+}
+function lobbyErr(msg){if(NET&&NET.active)return;modal.classList.add('solid');modal.innerHTML=`<div class="box"><h2>Online-Spiel</h2><p>${msg}</p><div class="btns"><button class="pri" id="lb">Zurück</button></div></div>`;modal.hidden=false;$('#lb').onclick=()=>{netLeave();openSetup(true)}}
+function renderLobby(note){
+  const d=NET.doc,m=d.meta,cfg=m.cfg,keys=ORDER[cfg.n],sl=m.slots||{},mine=NET.color,link=`${location.origin}${location.pathname}?spiel=${NET.code}`;
+  const taken=Object.values(sl).filter(x=>x.pid&&x.cid!=myCid).map(x=>x.pid),full=keys.every(k=>sl[k]&&(sl[k].kind=='ai'||sl[k].cid));
+  modal.classList.add('solid');
+  modal.innerHTML=`<div class="box setup"><h2>Online-Spiel ${NET.code}</h2>
+<p>Schick deinen Freunden diesen Link oder den Code <b class="num">${NET.code}</b>:</p><div class="btns"><input id="lnk" readonly value="${link}" style="flex:1 1 240px;min-height:44px;font-size:15px;background:#0b1512;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:0 10px"><button id="cp">Link kopieren</button></div>
+<p class="mut">${SZN[cfg.size]} Karte · ${cfg.n} Spieler${cfg.n==4&&cfg.teams?' · 2 gegen 2':''} · Computer-Stufe ${DIFF[cfg.diff].n}</p>
+${!mine?`<div class="opt"><span>Du bist</span><div class="seg">${Object.entries(PEOPLE).map(([id,pp])=>`<button type="button" data-pid="${id}" class="${NET.pid==id?'on':''}" ${taken.includes(id)?'disabled':''}><img class="av sm" alt="" src="${pp.img}">${pp.n}</button>`).join('')}</div></div>`:''}
+<div class="opt col"><span>Plätze</span>${keys.map((k,s)=>{const x=sl[k]||{kind:'h'};const pp=PEOPLE[x.pid];return`<div class="pl"><span><span class="chip" style="background:${PAL[k].c}"></span>${PAL[k].n}${cfg.n==4&&cfg.teams?` <span class="mut">· Team ${s%2?'Nord':'Süd'}</span>`:''}</span><span class="who">${x.kind=='ai'?'Computer':x.cid?`<img class="av sm" alt="" src="${pp.img}">${pp.n}${x.cid==myCid?' (du)':''}`:!mine?`<button data-take="${k}" ${!NET.pid||taken.includes(NET.pid)?'disabled':''}>Diese Farbe nehmen</button>`:'<span class="mut">wartet auf Mitspieler …</span>'}</span></div>`}).join('')}</div>
+${note?`<p><b>${note}</b></p>`:''}
+<p class="mut">${NET.host?(full?'Alle Plätze sind besetzt. Du kannst starten.':'Warte, bis alle Plätze besetzt sind, oder besetze freie Plätze mit dem Computer.'):mine?'Warte, bis der Gastgeber das Spiel startet …':'Wähle, wer du bist, und nimm dir eine freie Farbe.'}</p>
+<div class="btns">${NET.host?`<button class="pri" id="st" ${full?'':'disabled'}>Spiel starten</button><button id="fill">Freie Plätze mit Computer besetzen</button>`:''}<button id="lv">Verlassen</button></div></div>`;
+  modal.hidden=false;
+  $('#cp').onclick=()=>{const i=$('#lnk');i.select();(navigator.clipboard?navigator.clipboard.writeText(link):Promise.reject()).then(()=>{$('#cp').textContent='Kopiert'}).catch(()=>{try{document.execCommand('copy');$('#cp').textContent='Kopiert'}catch(e){}})};
+  modal.querySelectorAll('[data-pid]').forEach(b=>b.onclick=()=>{NET.pid=b.dataset.pid;renderLobby()});
+  modal.querySelectorAll('[data-take]').forEach(b=>b.onclick=async()=>{try{await rest(`/meta/slots/${b.dataset.take}`,'PUT',{kind:'h',pid:NET.pid,cid:myCid})}catch(e){renderLobby('Das hat nicht geklappt. Bitte noch einmal versuchen.')}});
+  const st=$('#st');if(st)st.onclick=()=>startOnline();
+  const fl=$('#fill');if(fl)fl.onclick=async()=>{for(const k of keys)if(!(sl[k]&&(sl[k].kind=='ai'||sl[k].cid)))await rest(`/meta/slots/${k}`,'PUT',{kind:'ai'})};
+  $('#lv').onclick=async()=>{try{if(mine&&!NET.host)await rest(`/meta/slots/${mine}`,'PUT',{kind:'h'})}catch(e){}netLeave();openSetup(true)};
+}
+async function createOnline(c){
+  const code=Array.from({length:5},()=>'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random()*32|0]).join('');
+  netConnectPrep(code,c.pid);
+  const keys=ORDER[c.n],slots={};for(const k of keys)slots[k]=c.kind[k]=='ai'?{kind:'ai'}:{kind:'h'};slots[c.myc]={kind:'h',pid:c.pid,cid:myCid};
+  try{await fetch(`${NET.url}/games/${code}.json`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({meta:{cfg:{n:c.n,size:c.size,teams:!!c.teams,diff:c.diff},host:myCid,created:Date.now(),slots}})}).then(r=>{if(!r.ok)throw new Error(r.status)})}
+  catch(e){lobbyErr('Der Spielserver hat nicht geantwortet. Stimmt die Adresse, und sind die Regeln veröffentlicht? In der Claude-Vorschau ist der Online-Modus gesperrt, er läuft nur in deiner GitHub-Version.');return}
+  netConnect(code,c.pid);
+}
+function netConnectPrep(code,pid){netLeave();NET={url:dbUrl(),code,pid,rev:0,active:false}}
+function startOnline(){
+  const m=NET.doc.meta,keys=ORDER[m.cfg.n],pl={};for(const k of ORDER[4])pl[k]='ai';for(const k of keys){const x=m.slots[k];pl[k]=x&&x.cid?x.pid:'ai'}
+  NET.active=true;NET.me=keys.indexOf(NET.color);
+  newGame({...m.cfg,pl},true);
+  $('#log').innerHTML='';log(`Online-Spiel ${NET.code} gestartet: Du spielst ${tag(NET.me)}.`,NET.me);
+  netPush();
+}
+function openOnline(c,join){
+  c.kind=c.kind||{blau:'h',rot:'h',gruen:'ai',gelb:'ai'};c.tab=join?'join':c.tab||'host';c.pid=c.pid||'steff';c.myc=c.myc||'blau';
+  const seg=(attr,opts,cur)=>`<div class="seg">${opts.map(([v,l,img])=>`<button type="button" data-${attr}="${v}" class="${String(cur)==String(v)?'on':''}">${img?`<img class="av sm" alt="" src="${img}">`:''}${l}</button>`).join('')}</div>`;
+  const render=()=>{
+    const keys=ORDER[c.n],humans=keys.filter(k=>c.kind[k]!='ai');if(!humans.includes(c.myc)){c.kind[c.myc]='h'}
+    const url=dbUrl(),persons=Object.entries(PEOPLE).map(([id,pp])=>[id,pp.n,pp.img]);
+    modal.innerHTML=`<div class="box setup"><h2>Online spielen</h2>
+${ONLINE_DB?'':`<div class="opt"><span>Spielserver</span><div class="btns"><input id="db" value="${url}" placeholder="https://…firebasedatabase.app" style="flex:1 1 240px;min-height:44px;font-size:16px;background:#0b1512;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:0 10px"></div></div>`}
+<div class="opt"><span>Was möchtest du?</span>${seg('tab',[['host','Neues Spiel erstellen'],['join','Einem Spiel beitreten']],c.tab)}</div>
+<div class="opt"><span>Du bist</span>${seg('pid',persons,c.pid)}</div>
+${c.tab=='host'?`
+<div class="opt"><span>Karte</span>${seg('size',[['k','Klein'],['g','Groß'],['r','Riesig']],c.size)}</div>
+<div class="opt"><span>Spieler</span>${seg('n',[[2,'2 Spieler'],[4,'4 Spieler']],c.n)}</div>
+${c.n==4?`<div class="opt"><span>Bündnisse</span>${seg('teams',[[0,'Jeder gegen jeden'],[1,'2 gegen 2']],+c.teams)}</div>`:''}
+<div class="opt col"><span>Farben</span>${keys.map((k,s)=>`<div class="pl"><span><span class="chip" style="background:${PAL[k].c}"></span>${PAL[k].n}${c.n==4&&c.teams?` <span class="mut">· Team ${s%2?'Nord':'Süd'}</span>`:''}${k==c.myc?' <b>(du)</b>':''}</span>${seg('kind-'+k,[['me','Ich'],['h','Mitspieler'],['ai','Computer']],k==c.myc?'me':c.kind[k])}</div>`).join('')}</div>
+<div class="opt"><span>Computer-Stufe</span>${seg('diff',DIFF.map((d,k)=>[k,d.n]),c.diff)}</div>
+<p class="mut">Du bekommst einen Code und einen Link für deine Mitspieler. Die Computer-Gegner rechnet dein Browser; lass das Spiel also offen, solange gespielt wird.</p>
+<div class="btns"><button class="pri" id="go">Spiel erstellen</button><button id="bk">Zurück</button></div>`:`
+<div class="opt"><span>Spiel-Code</span><div class="btns"><input id="jc" value="${c.code||''}" maxlength="5" autocapitalize="characters" placeholder="z. B. K7QXM" style="flex:0 1 180px;min-height:44px;font-size:20px;letter-spacing:.12em;text-transform:uppercase;background:#0b1512;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:0 10px"></div></div>
+<p class="mut">Den Code bekommst du vom Gastgeber. Wenn du schon mitspielst und nur neu geladen hast, kommst du so auch wieder ins Spiel.</p>
+<div class="btns"><button class="pri" id="go">Beitreten</button><button id="bk">Zurück</button></div>`}</div>`;
+    modal.hidden=false;modal.classList.add('solid');
+    const keep=()=>{const d=$('#db');if(d){try{localStorage.setItem('hexfront-db',d.value.trim())}catch(e){}}const j=$('#jc');if(j)c.code=j.value.trim().toUpperCase()};
+    modal.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{keep();c.tab=b.dataset.tab;render()});
+    modal.querySelectorAll('[data-pid]').forEach(b=>b.onclick=()=>{keep();c.pid=b.dataset.pid;render()});
+    modal.querySelectorAll('[data-size]').forEach(b=>b.onclick=()=>{keep();c.size=b.dataset.size;render()});
+    modal.querySelectorAll('[data-n]').forEach(b=>b.onclick=()=>{keep();c.n=+b.dataset.n;if(!ORDER[c.n].includes(c.myc))c.myc='blau';render()});
+    modal.querySelectorAll('[data-teams]').forEach(b=>b.onclick=()=>{keep();c.teams=b.dataset.teams=='1';render()});
+    modal.querySelectorAll('[data-diff]').forEach(b=>b.onclick=()=>{keep();c.diff=+b.dataset.diff;render()});
+    for(const k of ORDER[c.n])modal.querySelectorAll(`[data-kind-${k}]`).forEach(b=>b.onclick=()=>{keep();const v=b.getAttribute(`data-kind-${k}`);if(v=='me'){c.kind[c.myc]=c.kind[c.myc]=='ai'?'h':c.kind[c.myc];c.myc=k;c.kind[k]='h'}else if(k!=c.myc)c.kind[k]=v;render()});
+    $('#bk').onclick=()=>{keep();openSetup(true)};
+    $('#go').onclick=()=>{keep();if(!dbUrl()){alertBox('Bitte trage zuerst die Adresse des Spielservers ein.');return}
+      if(c.tab=='host')createOnline(c);
+      else{if(!/^[A-Z0-9]{5}$/.test(c.code||'')){alertBox('Der Code hat 5 Zeichen, z. B. K7QXM.');return}netConnect(c.code,c.pid);modal.innerHTML='<div class="box"><h2>Verbinde …</h2></div>'}};
+  };
+  const alertBox=msg=>{const p=document.createElement('p');p.innerHTML=`<b>${msg}</b>`;modal.querySelector('.box').append(p)};
+  render();
+}
+
 /* ---------- game setup ---------- */
 let CFG={n:2,size:'g',teams:false,diff:1,pl:{blau:'steff',rot:'ai',gruen:'ai',gelb:'ai'}};
 try{const c=JSON.parse(localStorage.getItem('hexfront-cfg2')||'null');if(c&&c.pl&&SIZES[c.n])CFG={...CFG,...c,pl:{...CFG.pl,...c.pl}}}catch(e){}
 const who=s=>SIDE[s].p?SIDE[s].p.n:SIDE[s].n;
 const tag=s=>SIDE[s].p?`${SIDE[s].p.n} (${SIDE[s].n})`:`${SIDE[s].n} (Computer)`;
 const face=(s,cls='av')=>SIDE[s].p?`<img class="${cls}" alt="" src="${SIDE[s].p.img}">`:`<span class="chip" style="background:${SIDE[s].c}"></span>`;
-function newGame(cfg){
-  CFG=cfg;try{localStorage.setItem('hexfront-cfg2',JSON.stringify(cfg))}catch(e){}
+function newGame(cfg,online){
+  if(!online)netLeave();CFG=cfg;if(!online)try{localStorage.setItem('hexfront-cfg2',JSON.stringify(cfg))}catch(e){}
   let n=cfg.n,[cl,rw,nc]=SIZES[n][cfg.size];
   COLS=cl;ROWS=rw;N=COLS*ROWS;
   let MG=null;for(let k=0;k<500&&!MG;k++)MG=tryGen(n,nc);
   if(!MG){n=2;MG=fixedMap()}
   const keys=ORDER[n];
-  SIDE=keys.map((k,s)=>({...PAL[k],key:k,f:n==2?(s?-1:1):(s<2?1:-1),p:PEOPLE[cfg.pl[k]]||null}));
+  SIDE=makeSides(n,cfg);
   G={n,map:[],units:[],turn:1,side:0,over:false,ai:keys.map(k=>!PEOPLE[cfg.pl[k]]),mines:[],team:keys.map((k,s)=>n==4&&cfg.teams?s%2:s),alive:keys.map(()=>true),diff:cfg.diff,nid:1,lastHuman:null,
     vis:keys.map(()=>new Uint8Array(N)),seen:keys.map(()=>new Uint8Array(N)),token:{}};
   G.cr=G.ai.map(a=>a?DIFF[G.diff].start:600);
@@ -401,6 +536,7 @@ function openSetup(first){
     const keys=ORDER[c.n],[cl,rw,nc]=SIZES[c.n][c.size];
     const seg=(attr,opts,cur)=>`<div class="seg">${opts.map(([v,l])=>`<button type="button" data-${attr}="${v}" class="${String(cur)==String(v)?'on':''}">${l}</button>`).join('')}</div>`;
     modal.innerHTML=`<div class="box setup"><h2>Neues Spiel</h2>
+<div class="opt"><span>Spielart</span><div class="seg"><button type="button" class="on">An diesem Gerät</button><button type="button" id="gonl">Online über das Internet</button></div></div>
 <div class="opt"><span>Karte</span>${seg('size',[['k','Klein'],['g','Groß'],['r','Riesig']],c.size)}</div>
 <div class="opt"><span>Spieler</span>${seg('n',[[2,'2 Spieler'],[4,'4 Spieler']],c.n)}</div>
 ${c.n==4?`<div class="opt"><span>Bündnisse</span>${seg('teams',[[0,'Jeder gegen jeden'],[1,'2 gegen 2']],+c.teams)}</div>`:''}
@@ -414,6 +550,7 @@ ${c.n==4?`<div class="opt"><span>Bündnisse</span>${seg('teams',[[0,'Jeder gegen
     modal.querySelectorAll('[data-diff]').forEach(b=>b.onclick=()=>{c.diff=+b.dataset.diff;render()});
     for(const k of keys)modal.querySelectorAll(`[data-pl-${k}]`).forEach(b=>b.onclick=()=>{const id=b.getAttribute(`data-pl-${k}`);if(id!='ai')for(const o of ORDER[4])if(o!=k&&c.pl[o]==id)c.pl[o]='ai';c.pl[k]=id;render()});
     $('#go').onclick=()=>{modal.classList.remove('solid');newGame(c)};
+    $('#gonl').onclick=()=>openOnline({n:c.n,size:c.size,teams:c.teams,diff:c.diff});
     const sx=$('#sx');if(sx)sx.onclick=()=>{modal.hidden=true;modal.classList.remove('solid')};
     $('#go').focus();
   };
@@ -672,11 +809,14 @@ function statsHtml(){
   return`<div class="scroll"><table class="stat"><tr><th></th>${SIDES().map(k=>`<th>${face(k,'av sm')}${who(k)}<br><span class="chip" style="background:${SIDE[k].c}"></span><span class="mut">${SIDE[k].n}</span></th>`).join('')}</tr>${rows.map(([n,f])=>{const vals=SIDES().map(k=>G.st[k][f]),m=Math.max(...vals,1);return`<tr><td>${n}</td>${vals.map((v,k)=>`<td><span class="num">${v}</span><i style="width:${v/m*100}%;background:${SIDE[k].c}"></i></td>`).join('')}</tr>`}).join('')}</table></div>`;
 }
 function finish(team,why){
-  G.over=true;clearSel();drawBg();updVis();
+  G.over=true;G.result={team,why};clearSel();drawBg();updVis();showResult();if(netOn())netPush();
+}
+function showResult(){
+  const{team,why}=G.result;
   const win=team==null?[]:SIDES().filter(s=>G.team[s]==team),hum=SIDES().filter(s=>!G.ai[s]);
   const names=win.map(s=>who(s)).join(' und ');
-  const head=hum.length==1?(win.includes(hum[0])?'Sieg!':'Niederlage'):win.length?`${names} ${win.length>1?'gewinnen':'gewinnt'}!`:'Spielende';
-  setTimeout(()=>{modal.classList.remove('solid');modal.innerHTML=`<div class="box"><div class="faces">${win.map(s=>face(s,'av lg')).join('')}</div><h2>${head}</h2><p>${why}${win.length&&hum.length==1?` Gewonnen ${win.length>1?'haben':'hat'} ${names}.`:''}</p><p class="mut">Runde ${G.turn}</p>${statsHtml()}<div class="btns"><button class="pri" id="again">Neues Spiel</button><button id="look">Karte ansehen</button></div></div>`;modal.hidden=false;$('#again').onclick=()=>openSetup(false);$('#look').onclick=()=>{modal.hidden=true};refresh()},500);
+  const head=netOn()?(win.includes(NET.me)?'Sieg!':'Niederlage'):hum.length==1?(win.includes(hum[0])?'Sieg!':'Niederlage'):win.length?`${names} ${win.length>1?'gewinnen':'gewinnt'}!`:'Spielende';
+  setTimeout(()=>{modal.classList.remove('solid');modal.innerHTML=`<div class="box"><div class="faces">${win.map(s=>face(s,'av lg')).join('')}</div><h2>${head}</h2><p>${why}${win.length&&(hum.length==1||netOn())?` Gewonnen ${win.length>1?'haben':'hat'} ${names}.`:''}</p><p class="mut">Runde ${G.turn}</p>${statsHtml()}<div class="btns"><button class="pri" id="again">Neues Spiel</button><button id="look">Karte ansehen</button></div></div>`;modal.hidden=false;$('#again').onclick=()=>openSetup(false);$('#look').onclick=()=>{modal.hidden=true};refresh()},500);
 }
 function clearSel(){sel=null;reach=null;targets=[];unl=null;pickM=null;poke()}
 function unloadCells(a,x){const m=U[(x||{k:'inf'}).k].m;return nbrs(ui(a)).filter(i=>{const t=G.map[i];if(MC[m][t.t]>=99||'FH'.includes(t.t)&&t.own!=a.s)return false;const o=uAt(i);return!o||(!ally(o.s,a.s)&&!seeU(a.s,o))})}
@@ -743,17 +883,17 @@ function startTurn(){
   for(const u of G.units)if(u.s==s){u.spotBy=null;u.cold=false;u.rails=0;u.moved=u.acted=false;const t=G.map[ui(u)];if(T[t.t].b&&t.own==s&&u.hp<20){const h=Math.min(repVal(u,t.t),20-u.hp);u.hp+=h;rep.push([ui(u),h])}
     if(u.cargo){let m=0;for(const x of u.cargo){x.moved=x.acted=false;const h=u.k=='apc'?Math.min(4,20-x.hp):0;x.hp+=h;m=Math.max(m,h)}if(m)rep.push([ui(u),m])}}
   for(const st of G.sites.filter(x=>x.s==s)){if(!G.units.some(u=>u.s==s&&u.k=='eng'&&ui(u)==st.i))continue;st.left--;if(st.left<=0){const t=G.map[st.i];t.t='S';t.own=s;t.home=-1;t.v=0;G.sites=G.sites.filter(x=>x!==st);log('Ein Bahnhof ist fertig.',s)}}
-  const hs=SIDES().filter(k=>!G.ai[k]&&G.alive[k]).length,hand=!G.ai[s]&&hs>1&&G.lastHuman!=null&&G.lastHuman!==s;
+  const hs=SIDES().filter(k=>!G.ai[k]&&G.alive[k]).length,hand=!netOn()&&!G.ai[s]&&hs>1&&G.lastHuman!=null&&G.lastHuman!==s;
   if(!G.ai[s])G.lastHuman=s;
   updVis();drawBg();for(const[i,h]of rep)txt(i,'+'+h,'#a6ec9b');log(`Runde ${G.turn}: ${tag(s)} am Zug${G.ai[s]?'':`, +${g} Credits`}.`,s);clearSel();refresh();
   if(hand){modal.classList.add('solid');modal.innerHTML=`<div class="box hand">${face(s,'av xl')}<h2>${who(s)} ist am Zug</h2><p><span class="chip" style="background:${SIDE[s].c}"></span>${SIDE[s].n}. Gib das Gerät weiter. Die Karte bleibt verdeckt, bis ${who(s)} bereit ist.</p><div class="btns"><button class="pri" id="ready">Bereit</button></div></div>`;modal.hidden=false;$('#ready').onclick=()=>{modal.hidden=true;modal.classList.remove('solid');focusHex(G.map.findIndex(t=>t.t=='H'&&t.home==s&&t.own==s),true)};$('#ready').focus()}
-  if(G.ai[s])aiTurn();
+  if(G.ai[s]&&(!netOn()||NET.host))aiTurn();
 }
-function advance(){let s=G.side;for(let k=0;k<G.n;k++){s=(s+1)%G.n;if(s==0){G.turn++;for(const t of G.map)if(t.t=='C'&&t.own>=0)t.age=(t.age||0)+1}if(G.alive[s])break}G.side=s;startTurn()}
-function endTurn(){if(busy||G.over||G.ai[G.side]||!modal.hidden)return;if(sel&&sel.moved)sel.acted=true;clearSel();advance()}
+function advance(){let s=G.side;for(let k=0;k<G.n;k++){s=(s+1)%G.n;if(s==0){G.turn++;for(const t of G.map)if(t.t=='C'&&t.own>=0)t.age=(t.age||0)+1}if(G.alive[s])break}G.side=s;startTurn();if(netOn())netPush()}
+function endTurn(){if(busy||G.over||!myTurn()||!modal.hidden)return;if(sel&&sel.moved)sel.acted=true;clearSel();advance()}
 
 async function onTap(i){
-  if(busy||G.over||G.ai[G.side]||!modal.hidden)return;
+  if(busy||G.over||!myTurn()||!modal.hidden)return;
   const s=G.side,u0=uAt(i),u=u0&&shown(u0)?u0:null;
   if(pickM){const a=pickM.a;if(reach&&reach.set.has(i)&&(pickM.kind!='rail'||G.cr[a.s]>=5)){doPick(i);return}if(a.rails)a.acted=true;clearSel();refresh();return}
   if(unl){const{a,x}=unl,ok=reach&&reach.set.has(i);clearSel();if(!ok){refresh();return}
@@ -774,7 +914,7 @@ async function onTap(i){
   const t=G.map[i];if(!u0&&t.t=='F'&&t.own==s){openBuild(i);return}
   refresh();
 }
-function nextUnit(){setTimeout(()=>sel&&focusHex(ui(sel)),0);if(busy||G.over||G.ai[G.side])return;const list=G.units.filter(u=>u.s==G.side&&!u.acted);if(!list.length)return;if(sel&&sel.moved)sel.acted=true;const k=sel?list.indexOf(sel):-1;const u=list.filter(x=>!x.acted)[(k+1)%list.length]||list[0];if(u&&!u.acted)select(u);refresh()}
+function nextUnit(){setTimeout(()=>sel&&focusHex(ui(sel)),0);if(busy||G.over||!myTurn())return;const list=G.units.filter(u=>u.s==G.side&&!u.acted);if(!list.length)return;if(sel&&sel.moved)sel.acted=true;const k=sel?list.indexOf(sel):-1;const u=list.filter(x=>!x.acted)[(k+1)%list.length]||list[0];if(u&&!u.acted)select(u);refresh()}
 
 /* ---------- build ---------- */
 const ICON={};
@@ -849,9 +989,9 @@ async function aiTurn(){
 function log(t,s){const li=document.createElement('li');li.innerHTML=`<span class="chip" style="background:${s>=0?SIDE[s].c:'#888'}"></span>`;li.append(t);const l=$('#log');l.prepend(li);while(l.children.length>80)l.lastChild.remove()}
 function refresh(){
   const s=G.side,v=viewer(),anyAi=G.ai.includes(true);
-  $('#bar').innerHTML=`<span>Runde <b>${G.turn}</b></span><span class="who">${face(s,'av sm')}<b>${who(s)}</b>${SIDE[s].p?`&nbsp;(${SIDE[s].n})`:''} am Zug${G.ai[s]?' – Computer denkt …':''}</span><span>${who(v)}: <b>${G.cr[v]}</b> Credits (+${gain(v)})</span><span class="mut">${SZN[CFG.size]} Karte · ${G.n} Spieler${G.n==4&&CFG.teams?' · 2 gegen 2':''}${anyAi?` · KI ${DIFF[G.diff].n}`:''}</span>`;
+  $('#bar').innerHTML=`<span>Runde <b>${G.turn}</b></span><span class="who">${face(s,'av sm')}<b>${who(s)}</b>${SIDE[s].p?`&nbsp;(${SIDE[s].n})`:''} am Zug${G.ai[s]?' – Computer denkt …':netOn()&&s!=NET.me?' – warte auf den Zug …':netOn()?' – <b>du bist dran</b>':''}</span><span>${who(v)}: <b>${G.cr[v]}</b> Credits (+${gain(v)})</span><span class="mut">${SZN[CFG.size]} Karte · ${G.n} Spieler${G.n==4&&CFG.teams?' · 2 gegen 2':''}${anyAi?` · KI ${DIFF[G.diff].n}`:''}${netOn()?` · Online-Spiel ${NET.code}`:''}</span>`;
   $('#sides').innerHTML=SIDES().map(k=>{const me=ally(k,v)||omni();const out=!G.alive[k];return`<div class="sd ${k==s?'on':''} ${out?'out':''}" style="border-left:5px solid ${SIDE[k].c}"><span class="who">${face(k,'av sm')}<b>${who(k)}</b></span>${SIDE[k].p?SIDE[k].n:'Computer'}${G.n==4&&CFG.teams?` · ${G.team[k]?'Nord':'Süd'}`:''}${out?'<span class="num">ausgeschieden</span>':`<span class="num">${me?G.cr[k]:'?'}</span>Credits${me?` · +${gain(k)}`:''}<br>${me?G.units.reduce((n,u)=>n+(u.s==k?1+(u.cargo?u.cargo.length:0):0),0)+' Einheiten':G.units.filter(u=>u.s==k&&shown(u)).length+' in Sicht'} · ${G.mem[v].filter(o=>o==k).length} Gebäude`}</div>`}).join('');
-  $('#end').disabled=busy||G.over||G.ai[s];$('#next').disabled=$('#end').disabled;
+  $('#end').disabled=busy||G.over||!myTurn();$('#next').disabled=$('#end').disabled;
   info();poke();
 }
 function info(){
@@ -892,7 +1032,7 @@ view.addEventListener('scroll',()=>{miniNeed=true},{passive:true});addEventListe
   try{if(localStorage.getItem('hexfront-mini')=='0')setMini(true)}catch(e){}
   $('#mmt').onclick=()=>{setMini(!mc.hidden);try{localStorage.setItem('hexfront-mini',mc.hidden?'0':'1')}catch(e){}}}view.addEventListener('mouseleave',()=>{edge=null});
 $('#zo').onclick=()=>{if(ZI>0){ZI--;resize(true)}};$('#zi').onclick=()=>{if(ZI<ZS.length-1){ZI++;resize(true)}};
-newGame(CFG);openSetup(true);requestAnimationFrame(draw);requestAnimationFrame(edgeScroll);
+newGame(CFG);{const q=new URLSearchParams(location.search).get('spiel');if(q)openOnline({n:CFG.n,size:CFG.size,teams:CFG.teams,diff:CFG.diff,code:q.toUpperCase()},true);else openSetup(true)}requestAnimationFrame(draw);requestAnimationFrame(edgeScroll);
 }
 </script>
 </body>
